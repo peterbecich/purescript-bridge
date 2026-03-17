@@ -22,6 +22,9 @@ module Language.PureScript.Bridge.SumType
     , jsonHelpers
     , genericShow
     , functor
+    , foldable
+    , traversable
+    , excludeFields
     , DataConstructor (..)
     , GDataConstructor
     , RecordEntry (..)
@@ -157,6 +160,8 @@ data Instance (lang :: Language)
   }
   | Newtype
   | Functor
+  | Foldable
+  | Traversable
   | Eq
   | Eq1
   | Ord
@@ -223,6 +228,18 @@ your responsibility to ensure your type is a functor.
 functor :: SumType t -> SumType t
 functor (SumType ti dc is) = SumType ti dc . nub $ Functor : is
 
+{- | Ensure that a foldable instance is generated for your type. It is
+your responsibility to ensure your type is foldable.
+-}
+foldable :: SumType t -> SumType t
+foldable (SumType ti dc is) = SumType ti dc . nub $ Foldable : is
+
+{- | Ensure that a traversable instance is generated for your type. It is
+your responsibility to ensure your type is traversable.
+-}
+traversable :: SumType t -> SumType t
+traversable (SumType ti dc is) = SumType ti dc . nub $ Traversable : is
+
 -- | Ensure that an `Eq` instance is generated for your type.
 equal :: SumType t -> SumType t
 equal (SumType ti dc is) = SumType ti dc . nub $ Eq : is
@@ -240,6 +257,26 @@ lenses (SumType ti dc is) = SumType ti dc . nub $ Lenses : is
 
 prisms :: SumType t -> SumType t
 prisms (SumType ti dc is) = SumType ti dc . nub $ Prisms : is
+
+-- | Remove fields by name from record constructors. Non-record constructors
+-- are left unchanged. If all fields are excluded, the constructor becomes
+-- nullary.
+--
+-- This is useful for server-only fields (e.g., @created@, @updated@) that
+-- the client doesn't need. PureScript's JSON decoder silently ignores
+-- extra fields in the wire format, so excluding them is safe.
+--
+-- @
+-- excludeFields [\"created\", \"updated\"] $ mkSumType \@Property
+-- @
+excludeFields :: [Text] -> SumType t -> SumType t
+excludeFields names (SumType ti dcs is) = SumType ti (map go dcs) is
+  where
+    go (DataConstructor n (Record entries)) =
+      case NE.filter (\e -> _recLabel e `notElem` names) entries of
+        []     -> DataConstructor n Nullary
+        (x:xs) -> DataConstructor n (Record (x NE.:| xs))
+    go dc = dc
 
 data DataConstructor (lang :: Language) = DataConstructor
   { _sigConstructor :: !Text
@@ -355,6 +392,10 @@ instanceToTypes Newtype =
     pure . constraintToType $ TypeInfo "purescript-newtype" "Data.Newtype" "Newtype" []
 instanceToTypes Functor =
     pure . constraintToType $ TypeInfo "purescript-prelude" "Prelude" "Functor" []
+instanceToTypes Foldable =
+    pure . constraintToType $ TypeInfo "purescript-foldable-traversable" "Data.Foldable" "Foldable" []
+instanceToTypes Traversable =
+    pure . constraintToType $ TypeInfo "purescript-foldable-traversable" "Data.Traversable" "Traversable" []
 instanceToTypes Eq =
     pure . constraintToType $ TypeInfo "purescript-prelude" "Prelude" "Eq" []
 instanceToTypes Eq1 =
@@ -409,7 +450,7 @@ instanceToImportLines DecodeJson =
           $ Set.fromList ["defaultOptions"]
         , ImportLine "Data.Argonaut.Decode.Class" (Just "Argonaut") mempty
         , ImportLine "Data.Argonaut.Decode.Class" Nothing
-          $ Set.fromList ["class DecodeJson", "class DecodeJsonField", "decodeJson"]
+          $ Set.fromList ["class DecodeJson", "decodeJson"]
         , ImportLine "Control.Lazy" Nothing $ Set.fromList ["defer"]
         ]
 {-|
@@ -443,6 +484,8 @@ instanceToImportLines DecodeJsonHelper =
         , ImportLine "Data.Tuple.Nested" Nothing $ Set.singleton "(/\\)"
         , ImportLine "Data.Argonaut.Decode.Aeson" (Just "D") mempty
         , ImportLine "Data.Map" (Just "Map") mempty
+        , ImportLine "Data.Argonaut.Decode.Class" Nothing
+          $ Set.singleton "class DecodeJsonField"
         ]
         <> instanceToImportLines DecodeJson
 instanceToImportLines (ForeignObject _ _) =
@@ -467,7 +510,11 @@ instanceToImportLines Lenses =
         [ ImportLine "Data.Lens" Nothing
           $ Set.fromList [ "Iso'", "Lens'", "Prism'", "iso", "lens", "prism'" ]
         ]
-instanceToImportLines Prisms = instanceToImportLines Prisms
+instanceToImportLines Prisms =
+    importsFromList
+        [ ImportLine "Data.Lens" Nothing
+          $ Set.fromList [ "Prism'", "prism'" ]
+        ]
 instanceToImportLines (Custom _) = mempty
 instanceToImportLines Generic = mempty
 instanceToImportLines Newtype =
@@ -478,6 +525,10 @@ instanceToImportLines Newtype =
         , ImportLine "Data.Newtype" Nothing $ Set.fromList ["class Newtype"]
         ]
 instanceToImportLines Functor = mempty
+instanceToImportLines Foldable =
+    importsFromList [ImportLine "Data.Foldable" Nothing $ Set.singleton "class Foldable"]
+instanceToImportLines Traversable =
+    importsFromList [ImportLine "Data.Traversable" Nothing $ Set.singleton "class Traversable"]
 instanceToImportLines Eq = mempty
 instanceToImportLines Eq1 = mempty
 instanceToImportLines Ord = mempty

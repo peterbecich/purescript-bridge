@@ -8,7 +8,6 @@
 module Language.PureScript.Bridge.Printer where
 
 import           Data.Char (isLower)
-import           Debug.Trace
 
 import           Control.Arrow ((&&&))
 import           Control.Lens (to, (%~), (<>~), (^.))
@@ -251,6 +250,15 @@ getVariableFromTypeInfo ti =
         Nothing     -> Nothing
         Just (f, _) -> if isLower f then Just x else Nothing
 
+-- | Recursively collect all type variables from a TypeInfo, including those
+-- nested inside type constructors (e.g., the @a@ in @NonEmptyArray a@).
+collectVariables :: TypeInfo 'PureScript -> [Text]
+collectVariables ti =
+  let self = case T.uncons (_typeName ti) of
+        Just (f, _) | isLower f -> [_typeName ti]
+        _                       -> []
+  in self <> concatMap collectVariables (_typeParameters ti)
+
 instance Eq Doc where
   (==) a b = (show a) == (show b)
 
@@ -262,8 +270,8 @@ instances st@(SumType t dcs is) = nub $ go <$> is
     getVariablesFromDataConstructor :: DataConstructor 'PureScript -> [Text]
     getVariablesFromDataConstructor dc = case _sigValues dc of
       Nullary   -> []
-      Normal ne -> catMaybes $ NE.toList $ NE.map getVariableFromTypeInfo ne
-      Record re -> catMaybes $ NE.toList $ NE.map (getVariableFromTypeInfo . _recValue) re
+      Normal ne -> concatMap collectVariables $ NE.toList ne
+      Record re -> concatMap (collectVariables . _recValue) $ NE.toList re
 
     usedVariables :: [Text]
     usedVariables = concatMap getVariablesFromDataConstructor dcs
@@ -336,7 +344,7 @@ instances st@(SumType t dcs is) = nub $ go <$> is
     go DecodeJson =
         mkInstance
             (mkType "DecodeJson" [t])
-            decodeJsonConstraints
+            (constrainWith "DecodeJson")
             ["decodeJson = defer \\_ -> genericDecodeAeson Argonaut.defaultOptions"]
     {-|
       This relies on unpublished PureScript library `purescript-bridge-json-helpers`:
@@ -364,6 +372,8 @@ instances st@(SumType t dcs is) = nub $ go <$> is
                 ]
     go GenericShow = mkInstance (mkType "Show" [t]) (showConstraints usedVariables) ["show a = genericShow a"]
     go Functor = mkDerivedInstance (mkType "Functor" [toKind1 t]) (const [])
+    go Foldable = mkDerivedInstance (mkType "Foldable" [toKind1 t]) (const [])
+    go Traversable = mkDerivedInstance (mkType "Traversable" [toKind1 t]) (const [])
     go Eq = mkDerivedInstance (mkType "Eq" [t]) eqConstraints
     go Eq1 = mkDerivedInstance (mkType "Eq1" [toKind1 t]) (const [])
     go Ord = mkDerivedInstance (mkType "Ord" [t]) ordConstraints
@@ -491,9 +501,6 @@ typeToEncode (TypeInfo "purescript-maybe" "Data.Maybe" "Maybe" [t]) =
 typeToEncode (TypeInfo "purescript-either" "Data.Either" "Either" [l, r]) =
     parens $
         "E.either" <+> typeToEncode l <+> typeToEncode r
-typeToEncode (TypeInfo "purescript-tuples" "Data.Tuple" "Tuple" ts) =
-    parens $
-        "E.tuple" <+> parens (hsep $ punctuate " >/\\<" $ typeToEncode <$> flattenTuple ts)
 typeToEncode (TypeInfo "purescript-tuples" "Data.Tuple" "Tuple" ts) =
     parens $
         "E.tuple" <+> parens (hsep $ punctuate " >/\\<" $ typeToEncode <$> flattenTuple ts)
@@ -770,7 +777,7 @@ mkType :: Text -> [PSType] -> PSType
 mkType = TypeInfo "" ""
 
 typeParams :: PSType -> [PSType]
-typeParams = filter (isLower . T.head . _typeName) . flattenTypeInfo
+typeParams = filter (maybe False (isLower . fst) . T.uncons . _typeName) . flattenTypeInfo
 
 encloseHsep :: Doc -> Doc -> Doc -> [Doc] -> Doc
 encloseHsep left right sp ds =
